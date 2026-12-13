@@ -705,7 +705,8 @@ proc genAtomicLoopRmw*(g: var CodeGen; dst, pReg, work: Reg; val: Location;
   g.movReg(dst, RAX)
 
 proc emitIntrinsicOps*(g: var CodeGen; op: IntrinsicOp; argBits: int;
-                      dst, src0: Reg; rotCount: int64) =
+                      dst, src0: Reg; rotCount: int64;
+                      src1: Reg = NoReg; signed = true) =
   ## Emit one intrinsic row's instruction(s) on ALREADY-PLACED operands. Shared by
   ## the allocator-driven path (`emitInstr`, which reads the placement out of
   ## `plan.locs`) and the `.assembler` path (`genAsmProc`, where the placement is
@@ -714,6 +715,21 @@ proc emitIntrinsicOps*(g: var CodeGen; op: IntrinsicOp; argBits: int;
   ## already seeded `dst` from operand 0 and passes `src0 == dst`.
   let bits = if argBits in [8, 16, 32]: 32 else: 64
   case op
+  of MinOp, MaxOp:
+    if dst != src0: g.movReg(dst, src0)
+    g.ab.tree CmpX64: (g.emReg src0; g.emReg src1)
+    let tag =
+      if op == MinOp: (if signed: CmovgeX64 else: CmovaeX64)
+      else: (if signed: CmovlX64 else: CmovbX64)
+    g.ab.tree tag: (g.emReg dst; g.emReg src1)
+  of AbsOp:
+    let tmp = g.pickStagingSealed("an abs sign mask", ScalarSlot, avoid = dst)
+    g.movReg(tmp, src0)
+    g.binImm(SarX64, tmp, 63)
+    if dst != src0: g.movReg(dst, src0)
+    g.binReg(XorX64, dst, tmp)
+    g.binReg(SubX64, dst, tmp)
+    g.giveBack tmp
   of BsfOp, CtzOp:
     # count-trailing-zeros == index of the least-significant set bit. `src == 0` is
     # undefined (the row says so); nimony's callers guard the zero case.

@@ -4557,6 +4557,75 @@ proc emitWidePopcount(g: var CodeGen; c: Cursor; arg: Cursor;
   g.dropWideRegs(scratch)
   dest = res
 
+proc emitWideMinMaxInto(g: var CodeGen; c: Cursor; argCurs: seq[Cursor];
+                        dstWide: WideRef) =
+  ## `Min`/`Max`/`Abs` of a 64-bit operand on a 32-bit target: compare or
+  ## negate the word pair, store the winner to `dstWide`.
+  var fc = c
+  inc fc                                          # callee symbol
+  let op = instrTargetOf(g.prog, fc.symId).op
+  let a = g.wideValueSlot(argCurs[0])
+  let scratch = g.takeWideRegs(5, "a 64-bit min/max")
+  let aLo = scratch[0]
+  let aHi = scratch[1]
+  g.wideLoad(aLo, a, 0)
+  g.wideLoad(aHi, a, 1)
+  if op == AbsOp:
+    let m = scratch[2]
+    let tmp = scratch[3]
+    let borrow = scratch[4]
+    g.binImm3(AsrA64, m, aHi, 63)
+    g.binReg3(EorA64, aLo, aLo, m)
+    g.movReg(tmp, aLo)
+    g.binReg3(SubA64, aLo, aLo, m)
+    g.movImm(borrow, 0)
+    let lSet = g.freshLabel()
+    let lHi = g.freshLabel()
+    g.ab.tree CmpA64: (g.emReg tmp; g.emReg m)
+    g.emBr(BloA64, lSet)
+    g.emBr(BA64, lHi)
+    g.emLab(lSet)
+    g.movImm(borrow, 1)
+    g.emLab(lHi)
+    g.binReg3(EorA64, aHi, aHi, m)
+    g.binReg3(SubA64, aHi, aHi, m)
+    g.binReg3(SubA64, aHi, aHi, borrow)
+    g.wideStore(dstWide, 0, aLo)
+    g.wideStore(dstWide, 1, aHi)
+  else:
+    let b = g.wideValueSlot(argCurs[1])
+    let bLo = scratch[2]
+    let bHi = scratch[3]
+    g.wideLoad(bLo, b, 0)
+    g.wideLoad(bHi, b, 1)
+    let signed = g.prog.resolveType(g.getType(argCurs[0])).typeKind == IT
+    let ltTag = if signed: BltA64 else: BloA64
+    let gtTag = if signed: BgtA64 else: BhiA64
+    let lA = g.freshLabel()
+    let lB = g.freshLabel()
+    let lEnd = g.freshLabel()
+    g.ab.tree CmpA64: (g.emReg aHi; g.emReg bHi)
+    g.emBr(if op == MinOp: ltTag else: gtTag, lA)
+    g.emBr(if op == MinOp: gtTag else: ltTag, lB)
+    g.ab.tree CmpA64: (g.emReg aLo; g.emReg bLo)
+    g.emBr(ltTag, if op == MinOp: lA else: lB)
+    if op == MinOp:
+      g.wideStore(dstWide, 0, bLo)
+      g.wideStore(dstWide, 1, bHi)
+    else:
+      g.wideStore(dstWide, 0, aLo)
+      g.wideStore(dstWide, 1, aHi)
+    g.emBr(BA64, lEnd)
+    g.emLab(lA)
+    g.wideStore(dstWide, 0, aLo)
+    g.wideStore(dstWide, 1, aHi)
+    g.emBr(BA64, lEnd)
+    g.emLab(lB)
+    g.wideStore(dstWide, 0, bLo)
+    g.wideStore(dstWide, 1, bHi)
+    g.emLab(lEnd)
+  g.dropWideRegs(scratch)
+
 proc emitInstr*(g: var CodeGen; c: Cursor; dest: var Location) =
   ## FUSED a64 `(instr SYM X*)`: operand placement inline (pool → survivor,
   ## never a bridge — the atomics own x14/x15/x16); resolved operand Locations
@@ -4671,6 +4740,15 @@ proc emitInstr*(g: var CodeGen; c: Cursor; dest: var Location) =
     return
   if tgt.op == PopcountOp and wordBits() == 32 and tgt.argBits == 64:
     g.emitWidePopcount(c, argCurs[0], dest)
+    return
+  if tgt.op in {MinOp, MaxOp, AbsOp} and wordBits() == 32 and tgt.argBits == 64:
+    var dstWide: WideRef
+    if dest.kind == NamedStack and not dest.spillTemp:
+      dstWide = slotWide(dest.name)
+    else:
+      dstWide = slotWide(g.mintWideSlot())
+      dest = namedStackLoc(dstWide.name, WideSlot)
+    g.emitWideMinMaxInto(c, argCurs, dstWide)
     return
   # Resolve the result FIRST and seal it, so an operand pick cannot land on it.
   var res = Location(kind: Undef)
@@ -4834,6 +4912,60 @@ proc emitInstr*(g: var CodeGen; c: Cursor; dest: var Location) =
     g.ab.tree RevA64: (g.emReg res.r; g.emReg src; g.ab.intLit bits)
     if tgt.argBits == 16:
       g.binImm(LsrA64, res.r, 16)
+  of MinOp, MaxOp:
+    let a1 = g.plan.planned(cursorToPosition(g.buf[], argCurs[1]))
+    var bReg = NoReg
+    var bBridge = NoReg
+    if a1.kind == InReg:
+      bReg = a1.r
+    else:
+      bBridge = g.takeBridge(avoid = res.r)
+      g.place(a1, bBridge)
+      bReg = bBridge
+    let signed = g.prog.resolveType(g.getType(argCurs[0])).typeKind == IT
+    if g.md.arch == Rv32:
+      let lWin = g.freshLabel()
+      let lEnd = g.freshLabel()
+      g.ab.tree CmpA64: (g.emReg src; g.emReg bReg)
+      g.emBr(if signed: BltA64 else: BloA64, lWin)
+      # fallthrough: b wins for Min when a >= b; a wins for Max when a >= b
+      let fallReg = if tgt.op == MinOp: bReg else: src
+      let winReg = if tgt.op == MinOp: src else: bReg
+      if res.r != fallReg: g.movReg(res.r, fallReg)
+      g.emBr(BA64, lEnd)
+      g.emLab(lWin)
+      if res.r != winReg: g.movReg(res.r, winReg)
+      g.emLab(lEnd)
+    else:
+      g.ab.tree CmpA64: (g.emReg src; g.emReg bReg)
+      let tag = if signed: CselltA64 else: CselloA64
+      g.ab.tree tag:
+        g.emReg res.r
+        if tgt.op == MinOp:
+          g.emReg src; g.emReg bReg
+        else:
+          g.emReg bReg; g.emReg src
+    if bBridge != NoReg: g.dropBridge bBridge
+  of AbsOp:
+    if g.md.arch == Rv32:
+      let t = g.takeBridge(avoid = res.r)
+      g.binImm3(AsrA64, t, src, 63)                        # sign mask
+      if res.r != src: g.movReg(res.r, src)
+      g.binReg(EorA64, res.r, t)
+      g.binReg(SubA64, res.r, t)
+      g.dropBridge t
+    else:
+      var t = NoReg
+      var base = src
+      if res.r == src:
+        t = g.takeBridge(avoid = res.r)
+        g.movReg(t, src)
+        base = t
+      if res.r != src: g.movReg(res.r, src)
+      g.emNeg(res.r)
+      g.ab.tree CmpA64: (g.emReg base; g.ab.intLit 0)
+      g.ab.tree CselltA64: (g.emReg res.r; g.emReg res.r; g.emReg base)
+      if t != NoReg: g.dropBridge t
   of RorOp, Mul3Op, UmulhOp:
     # The two-source AArch64 rows: three-address, so the destination needs no
     # copy of `a` first. A rotate exists at 32 and 64 bits only; the `w` forms
@@ -5269,7 +5401,19 @@ proc emitWideInto(g: var CodeGen; c0: Cursor; dst: WideRef) =
         let signedSrc = isSignedType(resolveType(g.prog, it))
         g.wideFromNarrowExpr(dst, innerC, (c.exprKind != CastC) and signedSrc)
     of CallC: g.wideCallInto(c, dst)
-    of AddrC, HaddrC, InstrC:
+    of InstrC:
+      var fc = c
+      var iop = NoIntrinsicOp
+      var iargs: seq[Cursor] = @[]
+      fc.into:
+        iop = instrTargetOf(g.prog, fc.symId).op; skip fc
+        while fc.hasMore: iargs.add fc; skip fc
+      if iop in {MinOp, MaxOp, AbsOp}:
+        g.emitWideMinMaxInto(c, iargs, dst)
+      else:
+        lengError c, "arkham cortex-m: `" & $c.exprKind &
+          "` producing a 64-bit value is not supported", lengInfo(c)
+    of AddrC, HaddrC:
       lengError c, "arkham cortex-m: `" & $c.exprKind &
         "` producing a 64-bit value is not supported", lengInfo(c)
     of EqC, NeqC, LtC, LeC, AndC, OrC, NotC:

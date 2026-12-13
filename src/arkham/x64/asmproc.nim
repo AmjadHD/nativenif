@@ -724,7 +724,10 @@ proc asmInstr*(g: var CodeGen; destC: Cursor; dst: Reg; c: Cursor) =
   let src0 = if inPlaceIntrinsicX64(tgt.op): dst else: g.asmRegOf(argCurs[0])
   if inPlaceIntrinsicX64(tgt.op):
     g.movReg(dst, g.asmRegOf(argCurs[0]))
-  g.emitIntrinsicOps(tgt.op, tgt.argBits, dst, src0, rotCount)
+  let src1 = if tgt.op in {MinOp, MaxOp} and argCurs.len > 1:
+               g.asmRegOf(argCurs[1]) else: NoReg
+  let signed = g.prog.resolveType(g.getType(argCurs[0])).typeKind == IT
+  g.emitIntrinsicOps(tgt.op, tgt.argBits, dst, src0, rotCount, src1, signed)
 
 proc asmVarDecl*(g: var CodeGen; c: Cursor) =
   ## `(var :nm (pragmas (register "rax")) T init?)` — a DECLARATION of a location,
