@@ -271,6 +271,11 @@ proc emitMla*(dest: var Bytes; rd, rn, rm, ra: Register) =
   ## MLA rd, rn, rm, ra  =>  rd = ra + rn*rm.
   dest.emitWide(0xFB00'u16 or reg(rn), (reg(ra) shl 12) or (reg(rd) shl 8) or reg(rm))
 
+proc emitTbh*(dest: var Bytes; rn: Register) =
+  ## TBH [pc, rn, lsl #1]: take the halfword at the table after this
+  ## instruction, index it by `rn`, and branch PC + 2*entry.
+  dest.emitWide(0xE8DF'u16, 0xF010'u16 or reg(rn))
+
 proc emitMls*(dest: var Bytes; rd, rn, rm, ra: Register) =
   ## MLS rd, rn, rm, ra  =>  rd = ra - rn*rm. The remainder half of a division:
   ## ARMv7-M has no modulo instruction, so `a mod b` is `sdiv` then `mls`.

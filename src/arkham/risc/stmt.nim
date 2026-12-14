@@ -618,75 +618,142 @@ proc genStmt*(g: var CodeGen; c: Cursor; flags: set[StmtFlag] = {}) =
 
 const CaseJmpMinBranches = 5
   ## Below this the compare chain is at most 4 links, cheaper than the
-  ## dispatch preamble (rebase+cmp+branch, then adr+movz+madd+br).
+  ## dispatch preamble (rebase+cmp+branch, then adr+movz+madd+br on A64,
+  ## cmp+cmp+tbh on Thumb).
+
+proc tryEmitCaseJmpA64(g: var CodeGen; c: Cursor; shape: CaseJmpShape;
+                       flags: set[StmtFlag]): bool =
+  ## AArch64 dense-case dispatch: uniform NOP-padded slots, `adr/movz/madd/br`.
+  result = false
+  # idx/base are picked before anything is emitted, so a dry pool falls back
+  # cleanly; the selector cannot call (the caller checks), so they stay valid.
+  let idxL = g.takeTmp(ScalarSlot)
+  let baseL = g.takeTmp(addrSlot())
+  if idxL.kind == InReg and baseL.kind == InReg:
+    if idxL.isTemp: g.bindTemp(idxL.r, idxL.typ)
+    if baseL.isTemp: g.bindTemp(baseL.r, baseL.typ)
+    let lEnd = g.freshLabel()
+    let lElse = if shape.hasElse: g.freshLabel() else: lEnd
+    var cc = c
+    cc.into:
+      let selC = cc
+      var selLoc = needsReg(g.valueSlot(selC))
+      g.emitValue(cc, selLoc); skip cc
+      # The dispatch destroys the index, so it works on a copy: the selector
+      # may be a live local's home.
+      var selBridge = NoReg
+      if selLoc.kind == InReg:
+        g.movReg(idxL.r, selLoc.r)
+      else:
+        selBridge = g.takeBridge(selLoc.typ)
+        g.place(selLoc, selBridge)
+        g.movReg(idxL.r, selBridge)
+      if selBridge != NoReg: g.dropBridge selBridge
+      elif selLoc.isTemp: g.unbindTemp(selLoc.r)
+      while cc.hasMore: skip cc
+      if shape.lo != 0: g.binImm(SubA64, idxL.r, shape.lo)
+      # One UNSIGNED compare catches both sides: sel < lo wraps to a huge value.
+      g.cmpImm(idxL.r, shape.hi - shape.lo)
+      g.emBr(BhiA64, lElse)
+      var released = false
+      g.ab.tree CasejmpA64:
+        g.emReg idxL.r
+        g.emReg baseL.r
+        for (v, body) in shape.vals:
+          g.ab.tree StmtsA64:
+            if not released:
+              # idx/base are dead once the indirect jump ran: release them as
+              # slot 0's first (zero-byte) statements so the bodies can reuse
+              # them.
+              g.freeVal baseL
+              g.freeVal idxL
+              released = true
+            g.genStmt(body, flags * {TailPos})
+            if not (TailPos in flags and g.emReturnHere()): g.emBr(BA64, lEnd)
+    if shape.hasElse:
+      g.emLab(lElse)
+      var e = shape.elseAt
+      e.into:
+        while e.hasMore:
+          var ne = e; skip ne
+          g.genStmt(e, armFlags(flags, ne)); skip e
+    g.emLab(lEnd)
+    result = true
+  else:
+    g.freeVal idxL
+    g.freeVal baseL
+
+proc tryEmitCaseJmpM(g: var CodeGen; c: Cursor; shape: CaseJmpShape;
+                     flags: set[StmtFlag]): bool =
+  ## Thumb dense-case dispatch: `tbh` over the halfword offset table.
+  result = false
+  # idx is picked before anything is emitted, so a dry pool falls back cleanly;
+  # the selector cannot call (the caller checks), so it stays valid across the
+  # selector's emission.
+  let idxL = g.takeTmp(ScalarSlot)
+  if idxL.kind == InReg:
+    if idxL.isTemp: g.bindTemp(idxL.r, idxL.typ)
+    let lEnd = g.freshLabel()
+    let lElse = if shape.hasElse: g.freshLabel() else: lEnd
+    var cc = c
+    cc.into:
+      let selC = cc
+      var selLoc = needsReg(g.valueSlot(selC))
+      g.emitValue(cc, selLoc); skip cc
+      while cc.hasMore: skip cc
+      # The table is indexed by `sel - lo`, and the rebase must not destroy a
+      # live local's home: work on a copy.
+      var selBridge = NoReg
+      var selReg: Reg
+      if selLoc.kind == InReg:
+        selReg = selLoc.r
+      else:
+        selBridge = g.takeBridge(selLoc.typ)
+        g.place(selLoc, selBridge)
+        selReg = selBridge
+      g.movReg(idxL.r, selReg)
+      if selBridge != NoReg: g.dropBridge selBridge
+      elif selLoc.isTemp: g.unbindTemp(selReg)
+      if shape.lo != 0: g.binImm(SubA64, idxL.r, shape.lo)
+      # One UNSIGNED compare catches both sides: sel < lo wraps to a huge value.
+      g.cmpImm(idxL.r, shape.hi - shape.lo)
+      g.emBr(BhiA64, lElse)
+      var released = false
+      g.ab.tree CasejmpM:
+        g.emReg idxL.r
+        for (v, body) in shape.vals:
+          g.ab.tree StmtsM:
+            if not released:
+              # idx is dead once the TBH ran: release it as slot 0's first
+              # (zero-byte) statement so the bodies can reuse it.
+              g.freeVal idxL
+              released = true
+            g.genStmt(body, flags * {TailPos})
+            if not (TailPos in flags and g.emReturnHere()): g.emBr(BA64, lEnd)
+    if shape.hasElse:
+      g.emLab(lElse)
+      var e = shape.elseAt
+      e.into:
+        while e.hasMore:
+          var ne = e; skip ne
+          g.genStmt(e, armFlags(flags, ne)); skip e
+    g.emLab(lEnd)
+    result = true
+  else:
+    g.freeVal idxL
 
 proc tryEmitCaseJmp(g: var CodeGen; c: Cursor; flags: set[StmtFlag]): bool =
   ## Lower a DENSE `case` as a computed goto (`(casejmp …)`, see nifasm): the
-  ## branch bodies become uniform NOP-padded slots and the dispatch is
-  ## `br slots + (sel-lo)*N` — no compare chain, no lookup table, no memory
-  ## load. A non-match (sel < lo or > hi, one unsigned compare after the
-  ## rebase) falls to else / the end.
+  ## dispatch is arithmetic over the branch bodies, not a compare chain. A
+  ## non-match falls to else / the end.
   result = false
   var shape: CaseJmpShape
-  if g.md.arch == Arm64 and matchCaseJmp(c, CaseJmpMinBranches, shape) and
+  if matchCaseJmp(c, CaseJmpMinBranches, shape) and
      not subtreeHasCall(sub(c), g.prog.memIntrinsics):
-    # idx/base are picked before anything is emitted, so a dry pool falls back
-    # cleanly; the selector cannot call (checked above), so they stay valid.
-    let idxL = g.takeTmp(ScalarSlot)
-    let baseL = g.takeTmp(addrSlot())
-    if idxL.kind == InReg and baseL.kind == InReg:
-      if idxL.isTemp: g.bindTemp(idxL.r, idxL.typ)
-      if baseL.isTemp: g.bindTemp(baseL.r, baseL.typ)
-      let lEnd = g.freshLabel()
-      let lElse = if shape.hasElse: g.freshLabel() else: lEnd
-      var cc = c
-      cc.into:
-        let selC = cc
-        var selLoc = needsReg(g.valueSlot(selC))
-        g.emitValue(cc, selLoc); skip cc
-        # The dispatch destroys the index, so it works on a copy: the selector
-        # may be a live local's home.
-        var selBridge = NoReg
-        if selLoc.kind == InReg:
-          g.movReg(idxL.r, selLoc.r)
-        else:
-          selBridge = g.takeBridge(selLoc.typ)
-          g.place(selLoc, selBridge)
-          g.movReg(idxL.r, selBridge)
-        if selBridge != NoReg: g.dropBridge selBridge
-        elif selLoc.isTemp: g.unbindTemp(selLoc.r)
-        while cc.hasMore: skip cc
-        if shape.lo != 0: g.binImm(SubA64, idxL.r, shape.lo)
-        # One UNSIGNED compare catches both sides: sel < lo wraps to a huge value.
-        g.cmpImm(idxL.r, shape.hi - shape.lo)
-        g.emBr(BhiA64, lElse)
-        var released = false
-        g.ab.tree CasejmpA64:
-          g.emReg idxL.r
-          g.emReg baseL.r
-          for (v, body) in shape.vals:
-            g.ab.tree StmtsA64:
-              if not released:
-                # idx/base are dead once the indirect jump ran: release them as
-                # slot 0's first (zero-byte) statements so the bodies can reuse
-                # them.
-                g.freeVal baseL
-                g.freeVal idxL
-                released = true
-              g.genStmt(body, flags * {TailPos})
-              if not (TailPos in flags and g.emReturnHere()): g.emBr(BA64, lEnd)
-      if shape.hasElse:
-        g.emLab(lElse)
-        var e = shape.elseAt
-        e.into:
-          while e.hasMore:
-            var ne = e; skip ne
-            g.genStmt(e, armFlags(flags, ne)); skip e
-      g.emLab(lEnd)
-      result = true
-    else:
-      g.freeVal idxL
-      g.freeVal baseL
+    case g.md.arch
+    of Arm64: result = g.tryEmitCaseJmpA64(c, shape, flags)
+    of ThumbM: result = g.tryEmitCaseJmpM(c, shape, flags)
+    else: discard
 
 proc recordVarType*(g: var CodeGen; c: Cursor) =
   var cc = c
