@@ -522,6 +522,82 @@ proc genPopframeA64(ctx: var GenContext) =
                       arm64.Register(st.saves[0].reg),
                       arm64.Register(st.saves[1].reg), arm64.SP, 16'i32)
 
+proc genCasejmpA64(n: var Cursor; ctx: var GenContext) =
+  ## `(casejmp S T (stmts …)+)` — computed-goto case dispatch. The k-th
+  ## `(stmts …)` child is slot k's branch body; the bodies are emitted
+  ## back-to-back and NOP-padded to the measured uniform slot size N:
+  ##     adr  T, slots
+  ##     movz X16, #N
+  ##     madd T, S, X16, T
+  ##     br   T
+  ## so the dispatch is pure arithmetic, no lookup table and no memory load.
+  ## Every body must end in a terminating jump (arkham emits `b lEnd`), so the
+  ## padding is never executed. The [slots, end) region is layout-frozen: the
+  ## branch optimizers must not delete or shrink instructions inside it, or
+  ## `&slot0 + S*N` lands mid-instruction.
+  let start = n
+  intoOperands n:
+    let selOp = parseOperandA64(n, ctx)
+    if selOp.kind != okReg:
+      error("casejmp selector must be a register or register-bound local", start)
+    let baseOp = parseOperandA64(n, ctx)
+    if baseOp.kind != okReg:
+      error("casejmp scratch must be a register or register-bound local", start)
+    if baseOp.reg == selOp.reg:
+      error("casejmp scratch and selector occupy the same register (" & $baseOp.reg & ")", start)
+    let slotsLab = ctx.buf.createLabel()
+    arm64.emitAdr(ctx.buf, baseOp.reg, slotsLab)
+    let movzAt = ctx.buf.data.len
+    arm64.emitMovz(ctx.buf.data, arm64.X16, 0)         # N patched below
+    arm64.emitMadd(ctx.buf.data, baseOp.reg, baseOp.reg, selOp.reg, arm64.X16)
+    arm64.emitBr(ctx.buf.data, baseOp.reg)
+    ctx.clobberedA64.excl(selOp.reg)                   # both are freshly written here
+    ctx.clobberedA64.excl(baseOp.reg)
+    # ── slot bodies, back-to-back; measure each. Slots execute EXCLUSIVELY,
+    # so clobber state forks per slot and merges as the union. ──
+    ctx.buf.defineLabel(slotsLab)
+    let slotsStart = ctx.buf.data.len
+    let clobBefore = ctx.clobbered
+    let clobBeforeA64 = ctx.clobberedA64
+    var clobUnion = ctx.clobbered
+    var clobUnionA64 = ctx.clobberedA64
+    var bounds: seq[(int, int)] = @[]
+    while n.hasMore:
+      if not (n.kind == TagLit and n.tag == StmtsTagId):
+        error("casejmp children must be (stmts …) branch bodies", n)
+      let s = ctx.buf.data.len
+      ctx.clobbered = clobBefore
+      ctx.clobberedA64 = clobBeforeA64
+      genInstA64(n, ctx)                              # the StmtsA64 arm drains the body
+      clobUnion = clobUnion + ctx.clobbered
+      clobUnionA64 = clobUnionA64 + ctx.clobberedA64
+      bounds.add (s, ctx.buf.data.len)
+    ctx.clobbered = clobUnion
+    ctx.clobberedA64 = clobUnionA64
+    if bounds.len == 0:
+      error("casejmp requires at least one (stmts …) branch body", start)
+    var slotSize = 0
+    for (s, e) in bounds: slotSize = max(slotSize, e - s)
+    if slotSize > 0xFFFF:
+      error("casejmp slots exceed the movz immediate", start)
+    # ── NOP-pad every slot to the uniform size, last-to-first so earlier
+    # insert points stay valid; every recorded position past an insert is
+    # rebased ──
+    for i in countdown(bounds.len - 1, 0):
+      let (s, e) = bounds[i]
+      let pad = slotSize - (e - s)
+      if pad > 0:
+        insertRepeated(ctx.buf.data, e, 0'u8, pad)
+        for k in 0 ..< pad div 4:              # NOP = 1F 20 03 D5
+          ctx.buf.data[e + k*4] = 0x1F'u8
+          ctx.buf.data[e + k*4 + 1] = 0x20'u8
+          ctx.buf.data[e + k*4 + 2] = 0x03'u8
+          ctx.buf.data[e + k*4 + 3] = 0xD5'u8
+        shiftCodePositions(ctx, e, pad)
+    # patch the measured slot size into the movz (movzAt precedes the region)
+    arm64.patchMovz(ctx.buf.data, movzAt, arm64.X16, uint16(slotSize))
+    ctx.buf.fixedRanges.add (slotsStart, slotsStart + bounds.len * slotSize)
+
 proc genInstA64(n: var Cursor; ctx: var GenContext) =
   if n.kind != TagLit: error("Expected instruction", n)
   let instTag = tagToA64Inst(n.tag)
@@ -1109,6 +1185,8 @@ proc genInstA64(n: var Cursor; ctx: var GenContext) =
     if rm.kind != okReg: error("madd second source must be a register", n)
     arm64.emitMadd(ctx.buf.data, rd, rd, rn, rm.reg,
                    instTag in {MsubA64, MsubwA64}, w)
+
+  of CasejmpA64: genCasejmpA64(n, ctx)
 
   of And3A64:
     inc n
