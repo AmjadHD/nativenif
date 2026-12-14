@@ -583,17 +583,7 @@ proc genCasejmpA64(n: var Cursor; ctx: var GenContext) =
     # ── NOP-pad every slot to the uniform size, last-to-first so earlier
     # insert points stay valid; every recorded position past an insert is
     # rebased ──
-    for i in countdown(bounds.len - 1, 0):
-      let (s, e) = bounds[i]
-      let pad = slotSize - (e - s)
-      if pad > 0:
-        insertRepeated(ctx.buf.data, e, 0'u8, pad)
-        for k in 0 ..< pad div 4:              # NOP = 1F 20 03 D5
-          ctx.buf.data[e + k*4] = 0x1F'u8
-          ctx.buf.data[e + k*4 + 1] = 0x20'u8
-          ctx.buf.data[e + k*4 + 2] = 0x03'u8
-          ctx.buf.data[e + k*4 + 3] = 0xD5'u8
-        shiftCodePositions(ctx, e, pad)
+    ctx.padSlotsUniform(bounds, slotSize, 0xD503201F'u32)   # NOP
     # patch the measured slot size into the movz (movzAt precedes the region)
     arm64.patchMovz(ctx.buf.data, movzAt, arm64.X16, uint16(slotSize))
     ctx.buf.fixedRanges.add (slotsStart, slotsStart + bounds.len * slotSize)

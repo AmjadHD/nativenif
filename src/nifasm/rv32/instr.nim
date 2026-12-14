@@ -706,14 +706,7 @@ proc genCasejmpRv(n: var Cursor; ctx: var GenContext) =
     # ── NOP-pad every slot to the uniform size, last-to-first so earlier
     # insert points stay valid; every recorded position past an insert is
     # rebased ──
-    for i in countdown(bounds.len - 1, 0):
-      let (s, e) = bounds[i]
-      let pad = slotSize - (e - s)
-      if pad > 0:
-        insertRepeated(ctx.buf.data, e, 0'u8, pad)
-        for k in 0 ..< pad div 4:                     # NOP = 13 00 00 00
-          ctx.buf.data[e + k*4] = 0x13'u8
-        shiftCodePositions(ctx, e, pad)
+    ctx.padSlotsUniform(bounds, slotSize, 0x00000013'u32)   # NOP
     # patch the measured slot size into the li pair (liPos precedes the region)
     ctx.buf.data.patchRvLuiAddiPair(liPos, uint32(slotSize))
     ctx.buf.fixedRanges.add (slotsStart, slotsStart + bounds.len * slotSize)
